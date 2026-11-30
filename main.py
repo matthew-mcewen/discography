@@ -29,6 +29,8 @@ COGS = [
     "cogs.reaction_roles",
     "cogs.guess",
     "cogs.landing_rate",
+    "cogs.twitch",
+    "cogs.geonames",
 ]
 
 
@@ -92,6 +94,15 @@ class DiscographyBot(commands.Bot):
             replace_existing=True,
         )
 
+        geonames_cog = self.cogs["GeonamesCog"]
+        self.scheduler.add_job(
+            geonames_cog.post_leaderboard_summary,
+            "interval",
+            hours=self.config.geonames.leaderboard_interval_hours,
+            id="geonames_leaderboard",
+            replace_existing=True,
+        )
+
         self.scheduler.start()
         logger.info("Scheduler started.")
 
@@ -108,6 +119,9 @@ class DiscographyBot(commands.Bot):
     async def close(self) -> None:
         if self.scheduler and self.scheduler.running:
             self.scheduler.shutdown(wait=False)
+        twitch_cog = self.cogs.get("TwitchCog")
+        if twitch_cog is not None and twitch_cog.twitch_client is not None:
+            await twitch_cog.twitch_client.stop()
         if self.db_pool:
             await self.db_pool.close()
         await super().close()

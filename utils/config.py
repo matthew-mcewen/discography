@@ -23,6 +23,7 @@ class RoleConfig:
     reaction_role_admin: int = 0
     guess_judge: int = 0
     landing_rate_outcome: int = 0
+    twitch_subscriber: int = 0
 
 
 @dataclass(frozen=True)
@@ -51,6 +52,37 @@ class PredictionsConfig:
 
 
 @dataclass(frozen=True)
+class TwitchConfig:
+    # Broadcaster login whose chat "watch streak" notifications are tracked.
+    # Empty string disables the feature entirely.
+    channel_login: str = ""
+    # Flat BasicMiles awarded each time a linked member's watch streak increases.
+    streak_points: int = 25
+
+
+@dataclass(frozen=True)
+class GeonamesConfig:
+    enabled: bool = False
+    # Channel ID where the GeoNames place-chain game runs (0 = disabled).
+    channel_id: int = 0
+    # Base BasicMiles awarded for a valid place. Each player's rate compounds
+    # by +growth_rate for every consecutive valid place *they* play, and
+    # resets to this base the moment they submit an invalid one.
+    base_points: int = 10
+    growth_rate: float = 0.5
+    # A place can't be reused until it has fallen out of the last N accepted plays.
+    recent_window: int = 12
+    # A player can't play twice in a row unless this many minutes have passed
+    # since their own last valid play. Cleared instantly once anyone else plays.
+    cooldown_minutes: int = 45
+    # A player's escalating rate lazily resets to base once this long has
+    # passed since their last valid play (checked on their next play).
+    inactivity_reset_hours: int = 24
+    # How often the recurring leaderboard summary posts to the game channel.
+    leaderboard_interval_hours: int = 24
+
+
+@dataclass(frozen=True)
 class CompetitionConfig:
     # "dedicated" — full feature set: invalid posts are rejected, valid posts are
     #               deleted and reposted as a voting embed, only the vote emote
@@ -70,6 +102,8 @@ class BotConfig:
     coinflip: CoinflipConfig = field(default_factory=CoinflipConfig)
     predictions: PredictionsConfig = field(default_factory=PredictionsConfig)
     competition: CompetitionConfig = field(default_factory=CompetitionConfig)
+    twitch: TwitchConfig = field(default_factory=TwitchConfig)
+    geonames: GeonamesConfig = field(default_factory=GeonamesConfig)
 
 
 def load_config(path: str = "config.yaml") -> BotConfig:
@@ -110,6 +144,24 @@ def load_config(path: str = "config.yaml") -> BotConfig:
         raise ValueError("config.yaml 'competition.mode' must be 'dedicated' or 'basic'")
     competition = CompetitionConfig(mode=mode)
 
+    twitch_data = data.get("twitch", {})
+    twitch = TwitchConfig(
+        channel_login=str(twitch_data.get("channel_login", "")),
+        streak_points=int(twitch_data.get("streak_points", 25)),
+    )
+
+    geonames_data = data.get("geonames", {})
+    geonames = GeonamesConfig(
+        enabled=bool(geonames_data.get("enabled", False)),
+        channel_id=int(geonames_data.get("channel_id", 0)),
+        base_points=int(geonames_data.get("base_points", 10)),
+        growth_rate=float(geonames_data.get("growth_rate", 0.5)),
+        recent_window=int(geonames_data.get("recent_window", 12)),
+        cooldown_minutes=int(geonames_data.get("cooldown_minutes", 45)),
+        inactivity_reset_hours=int(geonames_data.get("inactivity_reset_hours", 24)),
+        leaderboard_interval_hours=int(geonames_data.get("leaderboard_interval_hours", 24)),
+    )
+
     roles_data = data["roles"]
     roles = RoleConfig(
         notification=roles_data["notification"],
@@ -119,6 +171,7 @@ def load_config(path: str = "config.yaml") -> BotConfig:
         reaction_role_admin=roles_data.get("reaction_role_admin", 0),
         guess_judge=roles_data.get("guess_judge", 0),
         landing_rate_outcome=roles_data.get("landing_rate_outcome", 0),
+        twitch_subscriber=roles_data.get("twitch_subscriber", 0),
     )
 
     return BotConfig(
@@ -129,4 +182,6 @@ def load_config(path: str = "config.yaml") -> BotConfig:
         coinflip=coinflip,
         predictions=predictions,
         competition=competition,
+        twitch=twitch,
+        geonames=geonames,
     )

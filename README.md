@@ -45,6 +45,14 @@ DISCORD_TOKEN=your_bot_token_here
 DATABASE_URL=postgresql://user:password@localhost:5432/discography
 ```
 
+To enable Twitch watch-streak tracking (see [Twitch watch-streak integration](#twitch-watch-streak-integration) below), also add:
+
+```
+TWITCH_CLIENT_ID=your_twitch_app_client_id
+TWITCH_CLIENT_SECRET=your_twitch_app_client_secret
+TWITCH_CHAT_REFRESH_TOKEN=printed_by_scripts/twitch_auth.py
+```
+
 ### 4. Configure the bot
 
 Edit `config.yaml` and replace the `0` placeholders with real IDs:
@@ -76,6 +84,17 @@ channels:
 
 roles:
   reaction_role_admin: 123456789 # Role that can use /reactionrole-* commands
+```
+
+To enable Twitch watch-streak tracking, also set:
+
+```yaml
+roles:
+  twitch_subscriber: 123456789   # Role required to use /link-twitch (0 = open to everyone)
+
+twitch:
+  channel_login: "your_twitch_channel"   # Broadcaster whose watch-streak notifications are tracked
+  streak_points: 25                      # BasicMiles awarded per watch-streak increase
 ```
 
 To find IDs: enable Developer Mode in Discord settings, then right-click any channel/role and choose **Copy ID**.
@@ -153,6 +172,7 @@ Changing `competition.mode` requires a bot restart.
 | `/points` | Check your own points balance (ephemeral — only you see the response) |
 | `!points` | Same as above, as a prefix command |
 | `/leaderboard` | View the current week's top 10 standings (ephemeral) |
+| `/link-twitch [username]` | Link your Twitch account so watch-streak increases on the tracked channel earn you BasicMiles (ephemeral; may require a role — see [Twitch watch-streak integration](#twitch-watch-streak-integration)) |
 
 ### Admin commands
 
@@ -200,6 +220,23 @@ Require the role set as `reaction_role_admin` in `config.yaml`.
 - As soon as at least one pair is configured, the bot posts (or updates) a panel embed in the `reaction_roles` channel listing every pair, and reacts to it with each configured emoji so members can just click.
 - Reacting to the panel with a configured emoji grants the paired role; removing the reaction removes the role.
 - Removing the last pair deletes the panel embed; it's reposted automatically the next time a pair is added.
+
+### Twitch watch-streak integration
+
+Members who watch the community's Twitch channel can earn BasicMiles automatically whenever Twitch reports their **watch streak** (Twitch's own "N reached a Y-broadcast watch streak!" chat notification) going up. This is entirely event-driven — the bot listens for Twitch's own notification rather than computing streaks itself.
+
+**One-time setup (done once, by the broadcaster or a moderator of the tracked channel):**
+
+1. Register a Twitch application at the [Twitch developer console](https://dev.twitch.tv/console/apps) and add `http://localhost:17563` as an OAuth Redirect URL. Put its client ID/secret in `.env` as `TWITCH_CLIENT_ID`/`TWITCH_CLIENT_SECRET`.
+2. Run `python scripts/twitch_auth.py` locally. It opens a browser to Twitch's authorization page — sign in as the broadcaster or a moderator of the channel you want tracked and approve. The script prints a `TWITCH_CHAT_REFRESH_TOKEN` value; paste it into `.env`.
+3. Set `twitch.channel_login` in `config.yaml` to that channel's login.
+4. Restart the bot. On startup it opens a persistent EventSub WebSocket connection and subscribes to that channel's chat notifications — check the logs for confirmation.
+
+**Member self-registration:** since Discord doesn't expose a member's linked Twitch account to bots, members link themselves with `/link-twitch <username>`. If `roles.twitch_subscriber` is set in `config.yaml`, only members with that role can use the command (0 = open to everyone).
+
+**Awards:** every time a linked member's watch streak increases, they receive a flat `twitch.streak_points` BasicMiles and an announcement is posted in the `bot_commands` channel.
+
+If `twitch.channel_login` is left blank, the whole integration is disabled — `/link-twitch` responds that it isn't configured, and no EventSub connection is opened.
 
 ---
 

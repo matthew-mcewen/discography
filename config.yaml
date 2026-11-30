@@ -15,6 +15,7 @@ roles:
   reaction_role_admin: 1503349513237303377                                     # Role ID allowed to use /reactionrole-* commands (0 = disabled)
   guess_judge: 1503349513237303377                                             # Role ID that judges /guess (sees guess_output, reacts 🥇🥈🥉, runs /guess-start and /guess-count) (0 = disabled)
   landing_rate_outcome: 1503349513237303377                                    # Role ID allowed to run /landing-rate-outcome (0 = disabled)
+  twitch_subscriber: 0                                                          # Role ID required to use /link-twitch (0 = open to everyone)
 
 points:
   name: "BasicMiles"
@@ -39,6 +40,22 @@ predictions:
   # placed yet, both outcomes start at decimal odds of 2.0. Larger values make
   # the odds drift more slowly as wagers come in. Must be > 0.
   seed_liquidity: 100
+
+twitch:
+  # Broadcaster login whose chat "watch streak" notifications are tracked.
+  # Empty string ("") disables the whole Twitch integration.
+  channel_login: "basicservice"
+  streak_points: 25             # BasicMiles awarded each time a linked member's watch streak increases
+
+geonames:
+  enabled: true
+  channel_id: 1576622467051552878  # Channel ID where the GeoNames place-chain game runs (0 = disabled)
+  base_points: 10                  # Base reward per valid play
+  growth_rate: 0.5                 # Reward rate compounds by +50% per consecutive valid play (per player)
+  recent_window: 12                # A place can't be reused until it has fallen out of the last N accepted plays
+  cooldown_minutes: 45             # Same player can't play twice in a row unless this many minutes have passed since their own last valid play
+  inactivity_reset_hours: 24       # A player's reward rate resets to base if their last valid play was this long ago
+  leaderboard_interval_hours: 24   # How often the recurring leaderboard summary posts
 
 # Optional: award a points multiplier to users with specific roles.
 # If a user has multiple matching roles, the highest multiplier wins.

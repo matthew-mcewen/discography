@@ -186,3 +186,91 @@ CREATE TABLE IF NOT EXISTS landing_rate_bets (
     -- One bet per user per round.
     UNIQUE (round_id, user_id)
 );
+
+-- ---------------------------------------------------------------------------
+-- Twitch integration (watch-streak point awards)
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS twitch_accounts (
+    id             SERIAL      PRIMARY KEY,
+    user_id        BIGINT      NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    twitch_user_id TEXT        NOT NULL UNIQUE,
+    twitch_login   TEXT        NOT NULL,
+    linked_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- One linked Twitch account per Discord member.
+    UNIQUE (user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_twitch_accounts_twitch_id
+    ON twitch_accounts (twitch_user_id);
+
+CREATE TABLE IF NOT EXISTS twitch_streak_awards (
+    id                SERIAL      PRIMARY KEY,
+    -- EventSub notification message id — the idempotency key. A redelivered
+    -- or replayed notification hits this UNIQUE constraint and is skipped,
+    -- so a watch-streak event can never award points twice.
+    event_message_id TEXT        NOT NULL UNIQUE,
+    twitch_user_id    TEXT        NOT NULL,
+    -- NULL if nobody had linked this Twitch account yet when the event arrived.
+    -- ON DELETE SET NULL (not CASCADE) so the dedupe row always survives.
+    user_id           BIGINT      NULL REFERENCES users(user_id) ON DELETE SET NULL,
+    streak_count      INTEGER     NOT NULL,
+    points_awarded    INTEGER     NOT NULL,
+    awarded_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_twitch_streak_awards_user
+    ON twitch_streak_awards (user_id);
+
+-- ---------------------------------------------------------------------------
+-- GeoNames (/place-help, /tutorial, channel game)
+-- ---------------------------------------------------------------------------
+
+-- Ordered log of accepted places in the current chain. Used for: last-letter
+-- lookup (most recent row), recent-N dedup window, and chain reset/empty detection.
+CREATE TABLE IF NOT EXISTS geonames_chain (
+    id              SERIAL      PRIMARY KEY,
+    place_name      TEXT        NOT NULL,
+    normalized_name TEXT        NOT NULL,
+    entity_type     TEXT        NOT NULL,
+    -- NULL = bot-seeded starting place (fresh enable or after an admin reset).
+    played_by       BIGINT      NULL REFERENCES users(user_id) ON DELETE SET NULL,
+    message_id      BIGINT      NULL,
+    points_awarded  INTEGER     NOT NULL DEFAULT 0,
+    played_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_geonames_chain_played_at
+    ON geonames_chain (played_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_geonames_chain_normalized
+    ON geonames_chain (normalized_name);
+
+-- Per-player game state: escalating rate tracking, lifetime stats, day-streak.
+CREATE TABLE IF NOT EXISTS geonames_players (
+    user_id             BIGINT      PRIMARY KEY REFERENCES users(user_id) ON DELETE CASCADE,
+    -- Count of this player's own uninterrupted valid plays; drives
+    -- rate = base_points * (1 + growth_rate) ^ consecutive_valid.
+    consecutive_valid   INTEGER     NOT NULL DEFAULT 0,
+    last_valid_play_at  TIMESTAMPTZ NULL,
+    points_won          INTEGER     NOT NULL DEFAULT 0,
+    day_streak          INTEGER     NOT NULL DEFAULT 0,
+    last_play_date      DATE        NULL,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Wikidata lookup cache: avoids re-querying the public SPARQL endpoint for
+-- names seen before (including names that cycle back after leaving the
+-- recent-N window, and repeated invalid attempts).
+CREATE TABLE IF NOT EXISTS geonames_lookup_cache (
+    id               SERIAL      PRIMARY KEY,
+    input_normalized TEXT        NOT NULL UNIQUE,
+    is_valid         BOOLEAN     NOT NULL,
+    canonical_name   TEXT        NULL,
+    entity_type      TEXT        NULL,
+    wikidata_qid     TEXT        NULL,
+    last_verified_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_geonames_cache_verified
+    ON geonames_lookup_cache (last_verified_at);

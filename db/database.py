@@ -1113,3 +1113,274 @@ async def save_landing_results(
                 "UPDATE landing_rate_bets SET points_change = %s WHERE id = %s",
                 (r["points_change"], r["bet_id"]),
             )
+
+
+# ---------------------------------------------------------------------------
+# Twitch integration
+# ---------------------------------------------------------------------------
+
+async def link_twitch_account(
+    pool: psycopg_pool.AsyncConnectionPool,
+    user_id: int,
+    twitch_user_id: str,
+    twitch_login: str,
+) -> None:
+    """Upsert the Discord<->Twitch link. One Twitch account per Discord user;
+    re-linking updates the login/id for that same user_id (e.g. a Twitch
+    username change, or the member correcting a mistaken link)."""
+    async with pool.connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO twitch_accounts (user_id, twitch_user_id, twitch_login)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (user_id) DO UPDATE
+                SET twitch_user_id = EXCLUDED.twitch_user_id,
+                    twitch_login   = EXCLUDED.twitch_login,
+                    linked_at      = now()
+            """,
+            (user_id, twitch_user_id, twitch_login),
+        )
+
+
+async def get_discord_user_id_for_twitch(
+    pool: psycopg_pool.AsyncConnectionPool,
+    twitch_user_id: str,
+) -> int | None:
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                "SELECT user_id FROM twitch_accounts WHERE twitch_user_id = %s",
+                (twitch_user_id,),
+            )
+            row = await cur.fetchone()
+    return row["user_id"] if row else None
+
+
+async def record_streak_award_if_new(
+    pool: psycopg_pool.AsyncConnectionPool,
+    event_message_id: str,
+    twitch_user_id: str,
+    user_id: int | None,
+    streak_count: int,
+    points_awarded: int,
+) -> bool:
+    """
+    Atomically record a watch-streak award attempt keyed by the EventSub
+    notification's message id and, if this is the first time it's been seen,
+    award the points directly (mirrors award_points_bulk's UPDATE, inlined so
+    the dedupe insert and the point award commit as one atomic unit on a
+    single connection). Returns True if this call performed the award (i.e.
+    the event was new), False if it was a duplicate delivery.
+    """
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                INSERT INTO twitch_streak_awards
+                    (event_message_id, twitch_user_id, user_id, streak_count, points_awarded)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (event_message_id) DO NOTHING
+                RETURNING id
+                """,
+                (event_message_id, twitch_user_id, user_id, streak_count, points_awarded),
+            )
+            inserted = await cur.fetchone()
+        if inserted is None:
+            return False
+
+        if user_id is not None and points_awarded > 0:
+            await conn.execute(
+                "UPDATE users SET points = points + %s, updated_at = now() WHERE user_id = %s",
+                (points_awarded, user_id),
+            )
+    return True
+
+
+# ---------------------------------------------------------------------------
+# GeoNames
+# ---------------------------------------------------------------------------
+
+async def get_last_chain_entry(
+    pool: psycopg_pool.AsyncConnectionPool,
+) -> dict[str, Any] | None:
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT id, place_name, normalized_name, entity_type,
+                       played_by, message_id, points_awarded, played_at
+                FROM geonames_chain
+                ORDER BY played_at DESC, id DESC
+                LIMIT 1
+                """
+            )
+            row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def get_recent_chain_names(
+    pool: psycopg_pool.AsyncConnectionPool,
+    limit: int,
+) -> set[str]:
+    """normalized_name of the last ``limit`` accepted plays, for the recent-N dedup ban."""
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT normalized_name
+                FROM geonames_chain
+                ORDER BY played_at DESC, id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = await cur.fetchall()
+    return {r["normalized_name"] for r in rows}
+
+
+async def append_chain_entry(
+    pool: psycopg_pool.AsyncConnectionPool,
+    place_name: str,
+    normalized_name: str,
+    entity_type: str,
+    played_by: int | None,
+    message_id: int | None,
+    points_awarded: int,
+) -> None:
+    async with pool.connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO geonames_chain
+                (place_name, normalized_name, entity_type, played_by, message_id, points_awarded)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            (place_name, normalized_name, entity_type, played_by, message_id, points_awarded),
+        )
+
+
+async def reset_chain(pool: psycopg_pool.AsyncConnectionPool) -> None:
+    """Admin reset: clear the chain (and therefore the recent-N dedup window)."""
+    async with pool.connection() as conn:
+        await conn.execute("DELETE FROM geonames_chain")
+
+
+async def get_geonames_player(
+    pool: psycopg_pool.AsyncConnectionPool,
+    user_id: int,
+) -> dict[str, Any] | None:
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT user_id, consecutive_valid, last_valid_play_at,
+                       points_won, day_streak, last_play_date, updated_at
+                FROM geonames_players
+                WHERE user_id = %s
+                """,
+                (user_id,),
+            )
+            row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def upsert_geonames_player_after_valid_play(
+    pool: psycopg_pool.AsyncConnectionPool,
+    user_id: int,
+    consecutive_valid: int,
+    points_won_delta: int,
+    day_streak: int,
+    last_play_date,
+) -> None:
+    async with pool.connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO geonames_players
+                (user_id, consecutive_valid, last_valid_play_at, points_won, day_streak, last_play_date)
+            VALUES (%s, %s, now(), %s, %s, %s)
+            ON CONFLICT (user_id) DO UPDATE
+                SET consecutive_valid  = EXCLUDED.consecutive_valid,
+                    last_valid_play_at = now(),
+                    points_won         = geonames_players.points_won + %s,
+                    day_streak         = EXCLUDED.day_streak,
+                    last_play_date     = EXCLUDED.last_play_date,
+                    updated_at         = now()
+            """,
+            (user_id, consecutive_valid, points_won_delta, day_streak, last_play_date, points_won_delta),
+        )
+
+
+async def reset_geonames_player_streak(
+    pool: psycopg_pool.AsyncConnectionPool,
+    user_id: int,
+) -> None:
+    """Called on that player's own invalid submission: drop their rate back to base."""
+    async with pool.connection() as conn:
+        await conn.execute(
+            "UPDATE geonames_players SET consecutive_valid = 0, updated_at = now() WHERE user_id = %s",
+            (user_id,),
+        )
+
+
+async def get_geonames_leaderboard(
+    pool: psycopg_pool.AsyncConnectionPool,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT u.user_id, u.display_name, p.points_won, p.day_streak
+                FROM geonames_players p
+                JOIN users u ON u.user_id = p.user_id
+                WHERE p.points_won > 0
+                ORDER BY p.points_won DESC, p.day_streak DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+async def get_cached_lookup(
+    pool: psycopg_pool.AsyncConnectionPool,
+    input_normalized: str,
+) -> dict[str, Any] | None:
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT input_normalized, is_valid, canonical_name, entity_type,
+                       wikidata_qid, last_verified_at
+                FROM geonames_lookup_cache
+                WHERE input_normalized = %s
+                """,
+                (input_normalized,),
+            )
+            row = await cur.fetchone()
+    return dict(row) if row else None
+
+
+async def upsert_cached_lookup(
+    pool: psycopg_pool.AsyncConnectionPool,
+    input_normalized: str,
+    is_valid: bool,
+    canonical_name: str | None,
+    entity_type: str | None,
+    wikidata_qid: str | None,
+) -> None:
+    async with pool.connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO geonames_lookup_cache
+                (input_normalized, is_valid, canonical_name, entity_type, wikidata_qid)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (input_normalized) DO UPDATE
+                SET is_valid         = EXCLUDED.is_valid,
+                    canonical_name   = EXCLUDED.canonical_name,
+                    entity_type      = EXCLUDED.entity_type,
+                    wikidata_qid     = EXCLUDED.wikidata_qid,
+                    last_verified_at = now()
+            """,
+            (input_normalized, is_valid, canonical_name, entity_type, wikidata_qid),
+        )
