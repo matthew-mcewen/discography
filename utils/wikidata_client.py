@@ -12,7 +12,11 @@ logger = logging.getLogger(__name__)
 
 WIKIDATA_API = "https://www.wikidata.org/w/api.php"
 REQUEST_TIMEOUT = 5.0  # seconds per call — these are small REST calls, not SPARQL
-USER_AGENT = "DiscographyBot/1.0 (Discord GeoNames game; https://github.com/)"
+# Wikimedia's User-Agent policy (meta.wikimedia.org/wiki/User-Agent_policy) asks
+# for a real contact/project URL; requests without one are throttled harder by
+# WMF's edge rate limiter, which is likely why a generic placeholder UA was
+# getting hit with frequent 429s from the droplet's (shared, datacenter) IP.
+USER_AGENT = "DiscographyBot/1.0 (https://github.com/matthew-mcewen/discography; Discord GeoNames game)"
 
 # Wikidata classes a submitted name is allowed to resolve to (via wdt:P31/P279*):
 #   Q486972  human settlement        (city/town/village/hamlet, ...)
@@ -167,20 +171,27 @@ _ALLOWED_SET = set(ALLOWED_CLASS_QIDS)
 _LANDMARK_SET = set(LANDMARK_CLASS_QIDS)
 
 
+_RATE_LIMIT_BACKOFFS = (1.5, 3.0)  # seconds, used only for a bare 429
+
+
 async def _wd_api_get(client: httpx.AsyncClient, params: dict) -> dict:
     # A bare 429 is almost always a brief burst-rate limit rather than a real
-    # outage, so it gets exactly one short backoff-and-retry here; any other
-    # failure (timeout, connection error, other HTTP status) is still a single
-    # bounded attempt — the player's natural re-send is the retry path.
-    for attempt in (1, 2):
+    # outage, so it gets a couple of short backoff-and-retries here, honoring
+    # Retry-After when WMF sends one; any other failure (timeout, connection
+    # error, other HTTP status) is still a single bounded attempt — the
+    # player's natural re-send is the retry path.
+    attempts = len(_RATE_LIMIT_BACKOFFS) + 1
+    for attempt in range(1, attempts + 1):
         try:
             resp = await client.get(
                 WIKIDATA_API,
                 params={**params, "format": "json"},
                 headers={"User-Agent": USER_AGENT},
             )
-            if resp.status_code == 429 and attempt == 1:
-                await asyncio.sleep(1.5)
+            if resp.status_code == 429 and attempt < attempts:
+                retry_after = resp.headers.get("Retry-After")
+                delay = float(retry_after) if retry_after and retry_after.isdigit() else _RATE_LIMIT_BACKOFFS[attempt - 1]
+                await asyncio.sleep(min(delay, 10.0))
                 continue
             resp.raise_for_status()
             return resp.json()
@@ -201,8 +212,14 @@ async def _search_candidates(client: httpx.AsyncClient, text: str) -> list[dict]
 
 
 async def _get_entities(client: httpx.AsyncClient, ids: list[str]) -> dict[str, dict]:
-    """wbgetentities, batched: direct P31 (instance-of) ids, P1813 (short name,
-    en) if present, and the en label. One call for up to 50 ids."""
+    """wbgetentities, batched: direct P31 (instance-of) ids and the en label.
+    One call for up to 50 ids.
+
+    Deliberately does NOT use P1813 ("short name") for the canonical name:
+    live testing showed it's frequently a sports/ISO-style abbreviation
+    ("AUS", "DRC", "USA") rather than a nice common name, which would have
+    silently broken both the display and the same-first/last-letter check.
+    strip_political_form(label) below is the sole 'nice name' mechanism."""
     if not ids:
         return {}
     data = await _wd_api_get(
@@ -219,41 +236,82 @@ async def _get_entities(client: httpx.AsyncClient, ids: list[str]) -> dict[str, 
             for c in claims.get("P31", [])
             if c.get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("id")
         ]
-        short_name = None
-        for c in claims.get("P1813", []):
-            value = c.get("mainsnak", {}).get("datavalue", {}).get("value", {})
-            if value.get("language") == "en" and value.get("text"):
-                short_name = value["text"]
-                break
         label = ent.get("labels", {}).get("en", {}).get("value")
-        out[qid] = {"label": label, "p31": p31_ids, "short_name": short_name}
+        out[qid] = {"label": label, "p31": p31_ids}
     return out
+
+
+# Real-world administrative-division class hierarchies are often several
+# levels deep and country-specific (e.g. Wikidata's "metropolitan municipality
+# of Turkey" sits a few P279 hops below "administrative territorial entity"),
+# so a single hop isn't enough — but walking it breadth-first in small batched
+# REST calls, bounded to a handful of hops, stays far cheaper than the old
+# unbounded SPARQL P279* property path.
+MAX_CLASS_HOPS = 6
+
+# Class hierarchy is effectively static and heavily reused across different
+# place lookups (the same "city"/"municipality of X" classes recur constantly),
+# so an in-memory cache for the lifetime of the process avoids repeat calls.
+_CLASS_PARENTS_CACHE: dict[str, set[str]] = {}
+
+
+async def _get_direct_parents(client: httpx.AsyncClient, qids: list[str]) -> dict[str, set[str]]:
+    to_fetch = [q for q in qids if q not in _CLASS_PARENTS_CACHE]
+    if to_fetch:
+        data = await _wd_api_get(
+            client, {"action": "wbgetentities", "ids": "|".join(to_fetch), "props": "claims"}
+        )
+        entities = data.get("entities", {})
+        for qid in to_fetch:
+            _CLASS_PARENTS_CACHE[qid] = {
+                c["mainsnak"]["datavalue"]["value"]["id"]
+                for c in entities.get(qid, {}).get("claims", {}).get("P279", [])
+                if c.get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("id")
+            }
+    return {q: _CLASS_PARENTS_CACHE.get(q, set()) for q in qids}
 
 
 async def _classify_class_qids(client: httpx.AsyncClient, class_qids: set[str]) -> dict[str, str]:
     """Resolve each P31 class to the specific ALLOWED/LANDMARK class qid it
-    counts as. Classes already in one of those sets resolve to themselves;
-    anything else is checked one hop up via its own direct (non-transitive)
-    P279 parents. Returns {class_qid: resolved_qid_or_'other'}."""
+    transitively belongs to. Classes already in one of those sets resolve to
+    themselves; anything else walks P279 breadth-first, up to MAX_CLASS_HOPS,
+    stopping as soon as an ALLOWED/LANDMARK ancestor is found. Returns
+    {class_qid: resolved_qid_or_'other'}."""
     result = {q: q for q in class_qids if q in _ALLOWED_SET or q in _LANDMARK_SET}
-    unknown = [q for q in class_qids if q not in result]
-    if not unknown:
-        return result
+    unresolved = {q for q in class_qids if q not in result}
+    ancestors: dict[str, set[str]] = {q: {q} for q in unresolved}
 
-    data = await _wd_api_get(
-        client,
-        {"action": "wbgetentities", "ids": "|".join(unknown), "props": "claims"},
-    )
-    entities = data.get("entities", {})
-    for qid in unknown:
-        parents = {
-            c["mainsnak"]["datavalue"]["value"]["id"]
-            for c in entities.get(qid, {}).get("claims", {}).get("P279", [])
-            if c.get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("id")
-        }
-        allowed_parent = next((p for p in parents if p in _ALLOWED_SET), None)
-        landmark_parent = next((p for p in parents if p in _LANDMARK_SET), None)
-        result[qid] = allowed_parent or landmark_parent or "other"
+    for _ in range(MAX_CLASS_HOPS):
+        if not unresolved:
+            break
+        to_fetch = set()
+        for q in unresolved:
+            to_fetch |= ancestors[q]
+        parents_map = await _get_direct_parents(client, list(to_fetch))
+
+        resolved_now = set()
+        for q in unresolved:
+            next_frontier = set()
+            hit = None
+            for f in ancestors[q]:
+                for p in parents_map.get(f, set()):
+                    if p in _ALLOWED_SET or p in _LANDMARK_SET:
+                        hit = p
+                        break
+                    next_frontier.add(p)
+                if hit:
+                    break
+            if hit:
+                result[q] = hit
+                resolved_now.add(q)
+            else:
+                ancestors[q] = next_frontier
+
+        unresolved -= resolved_now
+        unresolved = {q for q in unresolved if ancestors[q]}  # drop dead ends (no further parents)
+
+    for q in unresolved:
+        result[q] = "other"
     return result
 
 
@@ -310,7 +368,7 @@ async def validate_place(raw_text: str) -> PlaceLookupResult:
         if entity_type is None:
             continue
         label = entry["label"] or text
-        canonical = entry["short_name"] or strip_political_form(label)
+        canonical = strip_political_form(label)
         return PlaceLookupResult(True, canonical, entity_type, qid)
 
     return PlaceLookupResult(False, None, None, None)
