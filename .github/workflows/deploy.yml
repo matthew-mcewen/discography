@@ -31,6 +31,8 @@ jobs:
               if ! git stash pop; then
                 echo "ERROR: local changes on the server conflict with the pulled code." >&2
                 echo "Resolve manually on the droplet: git status / git stash list." >&2
+                echo "--- conflicting diff (for the CI log) ---"
+                git diff
                 exit 1
               fi
             fi
