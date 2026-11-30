@@ -444,6 +444,25 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
     async def place_leaderboard(self, interaction: discord.Interaction) -> None:
         await self.view_leaderboard(interaction)
 
+    @app_commands.command(
+        name="recent-places",
+        description="Show the places that can't be reused yet (visible only to you)",
+    )
+    async def recent_places(self, interaction: discord.Interaction) -> None:
+        cfg = self.config.geonames
+        names = await db.get_recent_chain_place_names(self._pool, cfg.recent_window)
+        if not names:
+            await interaction.response.send_message("No places have been played yet.", ephemeral=True)
+            return
+        lines = [f"{i + 1}. {name}" for i, name in enumerate(names)]
+        embed = discord.Embed(
+            title="🚫 Recently played",
+            description="These can't be reused until they fall off the bottom of this list:\n\n"
+            + "\n".join(lines),
+            color=discord.Color.orange(),
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
     @app_commands.command(name="place-help", description="How the GeoNames place-chain game works")
     async def place_help(self, interaction: discord.Interaction) -> None:
         embed = self._build_help_embed()
@@ -502,7 +521,10 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
         )
         embed.add_field(
             name="No repeats",
-            value=f"A place can't be reused until it's fallen out of the last {cfg.recent_window} plays.",
+            value=(
+                f"A place can't be reused until it's fallen out of the last {cfg.recent_window} plays. "
+                "Use `/recent-places` to see that list (visible only to you)."
+            ),
             inline=False,
         )
         embed.add_field(

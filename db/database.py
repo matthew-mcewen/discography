@@ -1238,6 +1238,27 @@ async def get_recent_chain_names(
     return {r["normalized_name"] for r in rows}
 
 
+async def get_recent_chain_place_names(
+    pool: psycopg_pool.AsyncConnectionPool,
+    limit: int,
+) -> list[str]:
+    """Display-form place_name of the last ``limit`` accepted plays, most
+    recent first — for showing a player the current recency-embargo list."""
+    async with pool.connection() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(
+                """
+                SELECT place_name
+                FROM geonames_chain
+                ORDER BY played_at DESC, id DESC
+                LIMIT %s
+                """,
+                (limit,),
+            )
+            rows = await cur.fetchall()
+    return [r["place_name"] for r in rows]
+
+
 async def append_chain_entry(
     pool: psycopg_pool.AsyncConnectionPool,
     place_name: str,
