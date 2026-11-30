@@ -50,6 +50,7 @@ class DiscographyBot(commands.Bot):
         self.db_pool = None
         self.config = None
         self.scheduler: AsyncIOScheduler | None = None
+        self._guild_commands_synced = False
 
     async def setup_hook(self) -> None:
         # Load config
@@ -66,10 +67,10 @@ class DiscographyBot(commands.Bot):
             await self.load_extension(cog)
             logger.info("Loaded cog: %s", cog)
 
-        # Sync slash commands globally and to the dev guild for instant propagation
+        # Sync slash commands globally. Propagation to a guild that isn't
+        # instant-synced (see on_ready) can take up to ~an hour.
         await self.tree.sync()
-        await self.tree.sync(guild=discord.Object(id=1272200520756494416))
-        logger.info("Slash commands synced.")
+        logger.info("Slash commands synced globally.")
 
         # Start scheduler
         self.scheduler = AsyncIOScheduler(timezone="UTC")
@@ -108,6 +109,22 @@ class DiscographyBot(commands.Bot):
 
     async def on_ready(self) -> None:
         logger.info("Logged in as %s (id=%s)", self.user, self.user.id)
+
+        if not self._guild_commands_synced:
+            self._guild_commands_synced = True
+            # setup_hook runs before the gateway connects, so self.guilds is
+            # empty there. Copying the global command set into each guild's
+            # own tree and syncing it here makes new/changed commands (like
+            # /place) available instantly in every server the bot is in,
+            # instead of waiting on global sync's slow propagation.
+            for guild in self.guilds:
+                try:
+                    self.tree.copy_global_to(guild=guild)
+                    await self.tree.sync(guild=guild)
+                except discord.HTTPException:
+                    logger.exception("Failed to instant-sync commands to guild %s.", guild.id)
+            logger.info("Slash commands instant-synced to %d guild(s).", len(self.guilds))
+
         period = await db.ensure_active_period(self.db_pool)
         logger.info(
             "Active submission period: id=%s (%s → %s)",

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING
@@ -108,6 +109,7 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
         self.config = config
         self._ready_once = False
         self.sticky_view = GeonamesStickyView(self)
+        self._sticky_lock = asyncio.Lock()
 
     @property
     def _pool(self):
@@ -133,13 +135,22 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
             await interaction.response.send_message("Submit an actual place name.", ephemeral=True)
             return
 
-        await interaction.response.defer()
         author = interaction.user
+
+        # Immediate, permanent record of the attempt: "{name} played {text}".
+        # No mention/ping — this fires on every attempt, including invalid
+        # ones, and shouldn't notify the player each time.
+        played_embed = discord.Embed(description=f"Played **{raw_text}**", color=discord.Color.greyple())
+        played_embed.set_author(name=author.display_name, icon_url=author.display_avatar.url)
+        await interaction.response.send_message(embed=played_embed)
+        played_msg = await interaction.original_response()
+        status_msg = await played_msg.reply("⏳ Validating...")
 
         last_entry = await db.get_last_chain_entry(self._pool)
 
         # 1. Cooldown check first — cheap, no network call, and NOT treated as
-        # an invalid-place submission (no streak reset, no DB mutation).
+        # an invalid-place submission (no streak reset, no DB mutation, and no
+        # sticky reposition — only a valid play moves the sticky).
         if last_entry and last_entry["played_by"] == author.id:
             player = await db.get_geonames_player(self._pool, author.id)
             last_play = player["last_valid_play_at"] if player else None
@@ -149,12 +160,11 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
                 if last_play is not None:
                     remaining_td = cooldown - (datetime.now(timezone.utc) - last_play)
                     remaining = max(1, int(remaining_td.total_seconds() // 60))
-                msg = await interaction.followup.send(
-                    f"{author.mention} You need to wait for someone else to play "
+                await status_msg.edit(
+                    content=f"{author.mention} You need to wait for someone else to play "
                     f"(or {remaining} more min) before going again."
                 )
-                await msg.add_reaction("❌")
-                await self.repost_sticky()
+                await status_msg.add_reaction("❌")
                 return
 
         # 2. Resolve the submitted text: cache first, then Wikidata on a miss.
@@ -169,8 +179,8 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
                 result = await wikidata_client.validate_place(raw_text)
             except WikidataLookupError:
                 logger.warning("Wikidata lookup failed for '%s'", raw_text, exc_info=True)
-                await interaction.followup.send(
-                    "Place validation is temporarily unavailable — please try again shortly."
+                await status_msg.edit(
+                    content="Place validation is temporarily unavailable — please try again shortly."
                 )
                 return
             await db.upsert_cached_lookup(
@@ -182,27 +192,27 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
             entity_type = result.entity_type
 
         if not is_valid:
-            await self._handle_invalid(interaction, author)
+            await self._handle_invalid(status_msg, author)
             return
 
         # 3. First-letter-must-match-previous-last-letter.
         if last_entry and not letters_match(last_entry["place_name"], canonical):
-            await self._handle_invalid(interaction, author)
+            await self._handle_invalid(status_msg, author)
             return
 
         # 4. Same-first-and-last-letter self-ban (e.g. "Australia").
         if same_first_and_last_letter(canonical):
-            await self._handle_invalid(interaction, author)
+            await self._handle_invalid(status_msg, author)
             return
 
         # 5. Recent-N dedup.
         recent = await db.get_recent_chain_names(self._pool, cfg.recent_window)
         if wikidata_client.normalize(canonical) in recent:
-            await self._handle_invalid(interaction, author)
+            await self._handle_invalid(status_msg, author)
             return
 
         # 6. All checks passed.
-        await self._handle_valid(interaction, author, canonical, entity_type)
+        await self._handle_valid(status_msg, author, canonical, entity_type)
 
     @staticmethod
     def _cache_is_fresh(last_verified_at: datetime) -> bool:
@@ -210,7 +220,7 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
         return age < timedelta(days=CACHE_FRESHNESS_DAYS)
 
     async def _handle_valid(
-        self, interaction: discord.Interaction, author, canonical: str, entity_type: str,
+        self, status_msg: discord.Message, author, canonical: str, entity_type: str,
     ) -> None:
         cfg = self.config.geonames
         await db.upsert_user(self._pool, author.id, str(author), author.display_name)
@@ -240,13 +250,13 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
         )
 
         next_letter = unidecode(canonical).strip()[-1].upper()
-        msg = await interaction.followup.send(
-            f"Well done, you get {points}. The next place must start with **{next_letter}**"
+        await status_msg.edit(
+            content=f"Well done, you get {points}. The next place must start with **{next_letter}**"
         )
-        await msg.add_reaction("✅")
+        await status_msg.add_reaction("✅")
         await self.repost_sticky()
 
-    async def _handle_invalid(self, interaction: discord.Interaction, author) -> None:
+    async def _handle_invalid(self, status_msg: discord.Message, author) -> None:
         player = await db.get_geonames_player(self._pool, author.id)
         was_above_base = bool(player and player["consecutive_valid"] > 0)
         if player:
@@ -256,9 +266,8 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
         if was_above_base:
             text += f" Your reward reset to {self.config.geonames.base_points} points."
         text += " Try again."
-        msg = await interaction.followup.send(text, allowed_mentions=discord.AllowedMentions(users=True))
-        await msg.add_reaction("❌")
-        await self.repost_sticky()
+        await status_msg.edit(content=text, allowed_mentions=discord.AllowedMentions(users=True))
+        await status_msg.add_reaction("❌")
 
     # ------------------------------------------------------------------
     # Bot self-seeding when the chain is empty
@@ -326,21 +335,26 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
             logger.error("Could not find configured geonames channel %s for the sticky message.", cfg.channel_id)
             return
 
-        old_id_str = await db.get_setting(self._pool, STICKY_MESSAGE_ID_KEY)
-        if old_id_str:
-            try:
-                old_msg = await channel.fetch_message(int(old_id_str))
-                await old_msg.delete()
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException, ValueError):
-                pass
+        # Serialized: without this lock, two calls landing close together
+        # (e.g. two plays resolving around the same time) would both read the
+        # same old sticky id, both delete it, and both post a fresh one —
+        # producing duplicate sticky messages.
+        async with self._sticky_lock:
+            old_id_str = await db.get_setting(self._pool, STICKY_MESSAGE_ID_KEY)
+            if old_id_str:
+                try:
+                    old_msg = await channel.fetch_message(int(old_id_str))
+                    await old_msg.delete()
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException, ValueError):
+                    pass
 
-        embed = await self._build_sticky_embed()
-        try:
-            new_msg = await channel.send(embed=embed, view=self.sticky_view)
-        except (discord.Forbidden, discord.HTTPException):
-            logger.error("Failed to post GeoNames sticky message to channel %s.", cfg.channel_id)
-            return
-        await db.set_setting(self._pool, STICKY_MESSAGE_ID_KEY, str(new_msg.id))
+            embed = await self._build_sticky_embed()
+            try:
+                new_msg = await channel.send(embed=embed, view=self.sticky_view)
+            except (discord.Forbidden, discord.HTTPException):
+                logger.error("Failed to post GeoNames sticky message to channel %s.", cfg.channel_id)
+                return
+            await db.set_setting(self._pool, STICKY_MESSAGE_ID_KEY, str(new_msg.id))
 
     # ------------------------------------------------------------------
     # Leaderboard (button, slash command, and the 24h scheduled post)
