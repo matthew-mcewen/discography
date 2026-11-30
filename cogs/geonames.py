@@ -25,6 +25,11 @@ POSITION_EMOJIS = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣", "6️⃣", "7�
 # re-verifying it. Set generously since place facts rarely change.
 CACHE_FRESHNESS_DAYS = 30
 
+# bot_settings keys (generic key/value store already used elsewhere in the bot).
+STICKY_MESSAGE_ID_KEY = "geonames_sticky_message_id"
+LEADERBOARD_LAST_VIEW_KEY = "geonames_leaderboard_last_view_at"
+LEADERBOARD_VIEW_COOLDOWN_MINUTES = 10
+
 
 def compute_rate(base_points: int, growth_rate: float, consecutive_valid: int) -> int:
     """base_points * (1 + growth_rate) ** consecutive_valid, rounded for display.
@@ -58,52 +63,98 @@ def same_first_and_last_letter(place: str) -> bool:
     return folded[0] == folded[-1]
 
 
+class PlaceModal(discord.ui.Modal, title="Play a place"):
+    def __init__(self, cog: "GeonamesCog") -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+        self.place_name: discord.ui.TextInput = discord.ui.TextInput(
+            label="Place name", placeholder="e.g. Perth", max_length=100,
+        )
+        self.add_item(self.place_name)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await self.cog.handle_submission(interaction, str(self.place_name.value))
+
+
+class GeonamesStickyView(discord.ui.View):
+    """Persistent view (static custom_ids, no timeout) re-registered on every
+    cog load via bot.add_view so the buttons keep working across restarts."""
+
+    def __init__(self, cog: "GeonamesCog") -> None:
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Play", style=discord.ButtonStyle.primary, custom_id="geonames_play")
+    async def play_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        cfg = self.cog.config.geonames
+        if not cfg.enabled or not cfg.channel_id:
+            await interaction.response.send_message("GeoNames isn't enabled right now.", ephemeral=True)
+            return
+        if interaction.channel_id != cfg.channel_id:
+            await interaction.response.send_message(
+                f"This only works in <#{cfg.channel_id}>.", ephemeral=True
+            )
+            return
+        await interaction.response.send_modal(PlaceModal(self.cog))
+
+    @discord.ui.button(label="Leaderboard", style=discord.ButtonStyle.secondary, custom_id="geonames_leaderboard")
+    async def leaderboard_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await self.cog.view_leaderboard(interaction)
+
+
 class GeonamesCog(commands.Cog, name="GeonamesCog"):
     def __init__(self, bot: DiscographyBot, config: BotConfig) -> None:
         self.bot = bot
         self.config = config
-        self._seeded_this_session = False
+        self._ready_once = False
+        self.sticky_view = GeonamesStickyView(self)
 
     @property
     def _pool(self):
         return self.bot.db_pool
 
     # ------------------------------------------------------------------
-    # Core game loop
+    # Core game loop (shared by /place and the Play-button Modal)
     # ------------------------------------------------------------------
 
-    @commands.Cog.listener()
-    async def on_message(self, message: discord.Message) -> None:
-        if message.author.bot:
+    async def handle_submission(self, interaction: discord.Interaction, raw_text: str) -> None:
+        cfg = self.config.geonames
+        if not cfg.enabled or not cfg.channel_id:
+            await interaction.response.send_message("GeoNames isn't enabled right now.", ephemeral=True)
             return
-        if not self.config.geonames.enabled or not self.config.geonames.channel_id:
-            return
-        if message.channel.id != self.config.geonames.channel_id:
+        if interaction.channel_id != cfg.channel_id:
+            await interaction.response.send_message(
+                f"This only works in <#{cfg.channel_id}>.", ephemeral=True
+            )
             return
 
-        raw_text = message.content.strip()
+        raw_text = raw_text.strip()
         if not raw_text:
+            await interaction.response.send_message("Submit an actual place name.", ephemeral=True)
             return
+
+        await interaction.response.defer()
+        author = interaction.user
 
         last_entry = await db.get_last_chain_entry(self._pool)
 
         # 1. Cooldown check first — cheap, no network call, and NOT treated as
         # an invalid-place submission (no streak reset, no DB mutation).
-        if last_entry and last_entry["played_by"] == message.author.id:
-            player = await db.get_geonames_player(self._pool, message.author.id)
+        if last_entry and last_entry["played_by"] == author.id:
+            player = await db.get_geonames_player(self._pool, author.id)
             last_play = player["last_valid_play_at"] if player else None
-            cooldown = timedelta(minutes=self.config.geonames.cooldown_minutes)
+            cooldown = timedelta(minutes=cfg.cooldown_minutes)
             if last_play is None or (datetime.now(timezone.utc) - last_play) < cooldown:
                 remaining = "a few"
                 if last_play is not None:
                     remaining_td = cooldown - (datetime.now(timezone.utc) - last_play)
                     remaining = max(1, int(remaining_td.total_seconds() // 60))
-                await message.add_reaction("❌")
-                await message.reply(
-                    f"{message.author.mention} You need to wait for someone else to play "
-                    f"(or {remaining} more min) before going again.",
-                    mention_author=False,
+                msg = await interaction.followup.send(
+                    f"{author.mention} You need to wait for someone else to play "
+                    f"(or {remaining} more min) before going again."
                 )
+                await msg.add_reaction("❌")
+                await self.repost_sticky()
                 return
 
         # 2. Resolve the submitted text: cache first, then Wikidata on a miss.
@@ -118,9 +169,8 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
                 result = await wikidata_client.validate_place(raw_text)
             except WikidataLookupError:
                 logger.warning("Wikidata lookup failed for '%s'", raw_text, exc_info=True)
-                await message.reply(
-                    "Place validation is temporarily unavailable — please try again shortly.",
-                    mention_author=False,
+                await interaction.followup.send(
+                    "Place validation is temporarily unavailable — please try again shortly."
                 )
                 return
             await db.upsert_cached_lookup(
@@ -132,48 +182,47 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
             entity_type = result.entity_type
 
         if not is_valid:
-            await self._handle_invalid(message)
+            await self._handle_invalid(interaction, author)
             return
 
         # 3. First-letter-must-match-previous-last-letter.
         if last_entry and not letters_match(last_entry["place_name"], canonical):
-            await self._handle_invalid(message)
+            await self._handle_invalid(interaction, author)
             return
 
         # 4. Same-first-and-last-letter self-ban (e.g. "Australia").
         if same_first_and_last_letter(canonical):
-            await self._handle_invalid(message)
+            await self._handle_invalid(interaction, author)
             return
 
         # 5. Recent-N dedup.
-        recent = await db.get_recent_chain_names(self._pool, self.config.geonames.recent_window)
+        recent = await db.get_recent_chain_names(self._pool, cfg.recent_window)
         if wikidata_client.normalize(canonical) in recent:
-            await self._handle_invalid(message)
+            await self._handle_invalid(interaction, author)
             return
 
         # 6. All checks passed.
-        await self._handle_valid(message, canonical, entity_type)
+        await self._handle_valid(interaction, author, canonical, entity_type)
 
     @staticmethod
     def _cache_is_fresh(last_verified_at: datetime) -> bool:
         age = datetime.now(timezone.utc) - last_verified_at
         return age < timedelta(days=CACHE_FRESHNESS_DAYS)
 
-    async def _handle_valid(self, message: discord.Message, canonical: str, entity_type: str) -> None:
-        await db.upsert_user(
-            self._pool, message.author.id, str(message.author), message.author.display_name,
-        )
-        player = await db.get_geonames_player(self._pool, message.author.id)
+    async def _handle_valid(
+        self, interaction: discord.Interaction, author, canonical: str, entity_type: str,
+    ) -> None:
+        cfg = self.config.geonames
+        await db.upsert_user(self._pool, author.id, str(author), author.display_name)
+        player = await db.get_geonames_player(self._pool, author.id)
 
         effective_consecutive = player["consecutive_valid"] if player else 0
         if player and player["last_valid_play_at"]:
             inactive_for = datetime.now(timezone.utc) - player["last_valid_play_at"]
-            if inactive_for > timedelta(hours=self.config.geonames.inactivity_reset_hours):
+            if inactive_for > timedelta(hours=cfg.inactivity_reset_hours):
                 effective_consecutive = 0
 
-        points = compute_rate(
-            self.config.geonames.base_points, self.config.geonames.growth_rate, effective_consecutive,
-        )
+        points = compute_rate(cfg.base_points, cfg.growth_rate, effective_consecutive)
         new_consecutive = effective_consecutive + 1
 
         today_utc = datetime.now(timezone.utc).date()
@@ -182,32 +231,34 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
         new_day_streak = compute_day_streak(prior_day, today_utc, prior_streak)
 
         await db.upsert_geonames_player_after_valid_play(
-            self._pool, message.author.id, new_consecutive, points, new_day_streak, today_utc,
+            self._pool, author.id, new_consecutive, points, new_day_streak, today_utc,
         )
-        await db.award_points_bulk(self._pool, [(message.author.id, points)])
+        await db.award_points_bulk(self._pool, [(author.id, points)])
         await db.append_chain_entry(
             self._pool, canonical, wikidata_client.normalize(canonical), entity_type,
-            message.author.id, message.id, points,
+            author.id, None, points,
         )
 
-        await message.add_reaction("✅")
         next_letter = unidecode(canonical).strip()[-1].upper()
-        await message.channel.send(
+        msg = await interaction.followup.send(
             f"Well done, you get {points}. The next place must start with **{next_letter}**"
         )
+        await msg.add_reaction("✅")
+        await self.repost_sticky()
 
-    async def _handle_invalid(self, message: discord.Message) -> None:
-        player = await db.get_geonames_player(self._pool, message.author.id)
+    async def _handle_invalid(self, interaction: discord.Interaction, author) -> None:
+        player = await db.get_geonames_player(self._pool, author.id)
         was_above_base = bool(player and player["consecutive_valid"] > 0)
         if player:
-            await db.reset_geonames_player_streak(self._pool, message.author.id)
+            await db.reset_geonames_player_streak(self._pool, author.id)
 
-        await message.add_reaction("❌")
-        text = f"{message.author.mention} That's not an allowed place name."
+        text = f"{author.mention} That's not an allowed place name."
         if was_above_base:
             text += f" Your reward reset to {self.config.geonames.base_points} points."
         text += " Try again."
-        await message.channel.send(text, allowed_mentions=discord.AllowedMentions(users=True))
+        msg = await interaction.followup.send(text, allowed_mentions=discord.AllowedMentions(users=True))
+        await msg.add_reaction("❌")
+        await self.repost_sticky()
 
     # ------------------------------------------------------------------
     # Bot self-seeding when the chain is empty
@@ -229,39 +280,71 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
         if channel is None:
             logger.error("Could not find configured geonames channel %s to seed.", self.config.geonames.channel_id)
             return
-        next_letter = unidecode(name).strip()[-1].upper()
         try:
-            await channel.send(
-                f"Let's begin! The first place is **{name}**. The next place must start with **{next_letter}**."
-            )
+            await channel.send(f"Let's begin! The first place is **{name}**.")
         except (discord.Forbidden, discord.HTTPException):
             logger.error("Failed to post GeoNames seed message to channel %s.", self.config.geonames.channel_id)
 
     @commands.Cog.listener()
     async def on_ready(self) -> None:
-        if self._seeded_this_session:
+        if self._ready_once:
             return
-        self._seeded_this_session = True
+        self._ready_once = True
         await self._seed_chain_if_empty()
+        await self.repost_sticky()
 
     # ------------------------------------------------------------------
-    # Recurring leaderboard summary
+    # Sticky message (always the channel's last message)
     # ------------------------------------------------------------------
 
-    async def post_leaderboard_summary(self) -> None:
-        if not self.config.geonames.enabled or not self.config.geonames.channel_id:
+    async def _build_sticky_embed(self) -> discord.Embed:
+        last_entry = await db.get_last_chain_entry(self._pool)
+        if last_entry:
+            place = last_entry["place_name"]
+            next_letter = unidecode(place).strip()[-1].upper()
+            state = f"Current place: **{place}**. Next place must start with **{next_letter}**."
+        else:
+            state = "No plays yet — the bot will seed the first place shortly."
+
+        embed = discord.Embed(
+            title="🗺️ GeoNames",
+            description=(
+                "Chain real-world place names! Each place must **start** with the letter "
+                "the previous one **ended** with. Use `/place-help` for the full rules.\n\n"
+                + state
+            ),
+            color=discord.Color.teal(),
+        )
+        return embed
+
+    async def repost_sticky(self) -> None:
+        cfg = self.config.geonames
+        if not cfg.enabled or not cfg.channel_id:
             return
-        channel = self.bot.get_channel(self.config.geonames.channel_id)
+        channel = self.bot.get_channel(cfg.channel_id)
         if channel is None:
-            logger.error("Could not find configured geonames channel %s for leaderboard.", self.config.geonames.channel_id)
+            logger.error("Could not find configured geonames channel %s for the sticky message.", cfg.channel_id)
             return
 
-        entries = await db.get_geonames_leaderboard(self._pool, limit=10)
-        embed = self._build_leaderboard_embed(entries)
+        old_id_str = await db.get_setting(self._pool, STICKY_MESSAGE_ID_KEY)
+        if old_id_str:
+            try:
+                old_msg = await channel.fetch_message(int(old_id_str))
+                await old_msg.delete()
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException, ValueError):
+                pass
+
+        embed = await self._build_sticky_embed()
         try:
-            await channel.send(embed=embed)
+            new_msg = await channel.send(embed=embed, view=self.sticky_view)
         except (discord.Forbidden, discord.HTTPException):
-            logger.error("Failed to post GeoNames leaderboard to channel %s.", self.config.geonames.channel_id)
+            logger.error("Failed to post GeoNames sticky message to channel %s.", cfg.channel_id)
+            return
+        await db.set_setting(self._pool, STICKY_MESSAGE_ID_KEY, str(new_msg.id))
+
+    # ------------------------------------------------------------------
+    # Leaderboard (button, slash command, and the 24h scheduled post)
+    # ------------------------------------------------------------------
 
     def _build_leaderboard_embed(self, entries: list[dict]) -> discord.Embed:
         lines: list[str] = []
@@ -282,9 +365,70 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
         embed.timestamp = discord.utils.utcnow()
         return embed
 
+    async def view_leaderboard(self, interaction: discord.Interaction) -> None:
+        """Shared by the Leaderboard button and /place-leaderboard. Posts
+        publicly, subject to one server-wide 10-minute cooldown."""
+        cfg = self.config.geonames
+        if not cfg.enabled or not cfg.channel_id:
+            await interaction.response.send_message("GeoNames isn't enabled right now.", ephemeral=True)
+            return
+        if interaction.channel_id != cfg.channel_id:
+            await interaction.response.send_message(
+                f"This only works in <#{cfg.channel_id}>.", ephemeral=True
+            )
+            return
+
+        now = datetime.now(timezone.utc)
+        last_view_str = await db.get_setting(self._pool, LEADERBOARD_LAST_VIEW_KEY)
+        if last_view_str:
+            last_view = datetime.fromisoformat(last_view_str)
+            remaining = timedelta(minutes=LEADERBOARD_VIEW_COOLDOWN_MINUTES) - (now - last_view)
+            if remaining > timedelta(0):
+                minutes = max(1, int(remaining.total_seconds() // 60) + 1)
+                await interaction.response.send_message(
+                    f"The leaderboard was just posted — try again in about {minutes} min.",
+                    ephemeral=True,
+                )
+                return
+
+        await interaction.response.defer()
+        entries = await db.get_geonames_leaderboard(self._pool, limit=10)
+        embed = self._build_leaderboard_embed(entries)
+        await interaction.followup.send(embed=embed)
+        await db.set_setting(self._pool, LEADERBOARD_LAST_VIEW_KEY, now.isoformat())
+        await self.repost_sticky()
+
+    async def post_leaderboard_summary(self) -> None:
+        """24h scheduled post — independent of the on-demand cooldown above."""
+        cfg = self.config.geonames
+        if not cfg.enabled or not cfg.channel_id:
+            return
+        channel = self.bot.get_channel(cfg.channel_id)
+        if channel is None:
+            logger.error("Could not find configured geonames channel %s for leaderboard.", cfg.channel_id)
+            return
+
+        entries = await db.get_geonames_leaderboard(self._pool, limit=10)
+        embed = self._build_leaderboard_embed(entries)
+        try:
+            await channel.send(embed=embed)
+        except (discord.Forbidden, discord.HTTPException):
+            logger.error("Failed to post GeoNames leaderboard to channel %s.", cfg.channel_id)
+            return
+        await self.repost_sticky()
+
     # ------------------------------------------------------------------
     # Slash commands
     # ------------------------------------------------------------------
+
+    @app_commands.command(name="place", description="Play a place in the GeoNames chain")
+    @app_commands.describe(name="The place name")
+    async def place(self, interaction: discord.Interaction, name: str) -> None:
+        await self.handle_submission(interaction, name)
+
+    @app_commands.command(name="place-leaderboard", description="Show the GeoNames leaderboard")
+    async def place_leaderboard(self, interaction: discord.Interaction) -> None:
+        await self.view_leaderboard(interaction)
 
     @app_commands.command(name="place-help", description="How the GeoNames place-chain game works")
     async def place_help(self, interaction: discord.Interaction) -> None:
@@ -300,9 +444,10 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
                 "must *start* with **H** — e.g. **Hobart**.\n\n"
                 "Hobart ends in **t**, so the next player needs a place starting with **T** — "
                 "e.g. **Tokyo**. Tokyo ends in **o**, next needs **O** — e.g. **Oslo**. And so on!\n\n"
-                "Each valid place earns you points, and your own reward rate climbs 50% every "
-                "time you play correctly in a row — but it drops straight back to base the "
-                "moment you send something that doesn't qualify. See `/place-help` for the full rules."
+                "Use `/place <name>` or click **Play** on the pinned GeoNames message. Each "
+                "valid place earns you points, and your own reward rate climbs 50% every time "
+                "you play correctly in a row — but it drops straight back to base the moment "
+                "you submit something that doesn't qualify. See `/place-help` for the full rules."
             ),
             color=discord.Color.teal(),
         )
@@ -313,8 +458,8 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
         embed = discord.Embed(
             title="🗺️ GeoNames — How to play",
             description=(
-                "Chain real-world place names! Each place you submit must **start** with the "
-                "letter the previous accepted place **ended** with."
+                "Chain real-world place names with `/place <name>`! Each place you submit "
+                "must **start** with the letter the previous accepted place **ended** with."
             ),
             color=discord.Color.teal(),
         )
@@ -373,6 +518,7 @@ class GeonamesCog(commands.Cog, name="GeonamesCog"):
         await interaction.response.defer(ephemeral=True)
         await db.reset_chain(self._pool)
         await self._seed_chain_if_empty()
+        await self.repost_sticky()
         await interaction.followup.send("GeoNames chain reset.", ephemeral=True)
 
     # ------------------------------------------------------------------
@@ -412,4 +558,5 @@ async def setup(bot: DiscographyBot) -> None:
         if cmd.name == "geonames-reset":
             cmd.add_check(geonames_admin_check)
 
+    bot.add_view(cog.sticky_view)
     await bot.add_cog(cog)

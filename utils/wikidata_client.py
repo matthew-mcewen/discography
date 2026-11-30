@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 from dataclasses import dataclass
@@ -9,8 +10,8 @@ from unidecode import unidecode
 
 logger = logging.getLogger(__name__)
 
-SPARQL_ENDPOINT = "https://query.wikidata.org/sparql"
-REQUEST_TIMEOUT = 8.0  # seconds — conservative given this is a shared public endpoint
+WIKIDATA_API = "https://www.wikidata.org/w/api.php"
+REQUEST_TIMEOUT = 5.0  # seconds per call — these are small REST calls, not SPARQL
 USER_AGENT = "DiscographyBot/1.0 (Discord GeoNames game; https://github.com/)"
 
 # Wikidata classes a submitted name is allowed to resolve to (via wdt:P31/P279*):
@@ -28,8 +29,6 @@ ALLOWED_CLASS_QIDS = ("Q486972", "Q56061", "Q6256", "Q3624078", "Q5107")
 # Airport" case: the airport entity is a landmark, but "Perth Airport" is also
 # a real suburb name, so it's accepted).
 LANDMARK_CLASS_QIDS = ("Q41176", "Q811979", "Q1248784", "Q174782", "Q9842")
-
-_ALL_CLASS_QIDS = ALLOWED_CLASS_QIDS + LANDMARK_CLASS_QIDS
 
 # Non-continent macro-regions with no single clean Wikidata class — checked
 # before any network call. Extend this dict as new regions come up; it's a
@@ -164,44 +163,106 @@ def pick_seed_place() -> tuple[str, str]:
     return random.choice(SEED_PLACES)
 
 
-_SPARQL_QUERY = """
-SELECT DISTINCT ?item ?itemLabel ?class ?shortName WHERE {
-  SERVICE wikibase:mwapi {
-    bd:serviceParam wikibase:api "EntitySearch" .
-    bd:serviceParam wikibase:endpoint "www.wikidata.org" .
-    bd:serviceParam mwapi:search "%(text)s" .
-    bd:serviceParam mwapi:language "en" .
-    ?item wikibase:apiOutputItem mwapi:item .
-  }
-  ?item wdt:P31 ?instanceOf .
-  ?instanceOf wdt:P279* ?class .
-  VALUES ?class { %(classes)s }
-  OPTIONAL { ?item wdt:P1813 ?shortName . FILTER(LANG(?shortName) = "en") }
-  SERVICE wikibase:label { bd:serviceParam wikibase:language "en,mul" . }
-}
-LIMIT 50
-"""
+_ALLOWED_SET = set(ALLOWED_CLASS_QIDS)
+_LANDMARK_SET = set(LANDMARK_CLASS_QIDS)
 
 
-async def _query_wikidata(raw_text: str) -> list[dict]:
-    classes = " ".join(f"wd:{q}" for q in _ALL_CLASS_QIDS)
-    # SPARQL string literal: escape backslashes and double quotes.
-    escaped = raw_text.replace("\\", "\\\\").replace('"', '\\"')
-    query = _SPARQL_QUERY % {"text": escaped, "classes": classes}
-
-    try:
-        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+async def _wd_api_get(client: httpx.AsyncClient, params: dict) -> dict:
+    # A bare 429 is almost always a brief burst-rate limit rather than a real
+    # outage, so it gets exactly one short backoff-and-retry here; any other
+    # failure (timeout, connection error, other HTTP status) is still a single
+    # bounded attempt — the player's natural re-send is the retry path.
+    for attempt in (1, 2):
+        try:
             resp = await client.get(
-                SPARQL_ENDPOINT,
-                params={"query": query, "format": "json"},
-                headers={"Accept": "application/sparql-results+json", "User-Agent": USER_AGENT},
+                WIKIDATA_API,
+                params={**params, "format": "json"},
+                headers={"User-Agent": USER_AGENT},
             )
+            if resp.status_code == 429 and attempt == 1:
+                await asyncio.sleep(1.5)
+                continue
             resp.raise_for_status()
-            data = resp.json()
-    except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPStatusError) as exc:
-        raise WikidataLookupError(f"Wikidata query failed: {exc}") from exc
+            return resp.json()
+        except (httpx.TimeoutException, httpx.ConnectError, httpx.HTTPStatusError) as exc:
+            raise WikidataLookupError(f"Wikidata API call failed: {exc}") from exc
+    raise WikidataLookupError("Wikidata API call failed: repeated 429 Too Many Requests")
 
-    return data.get("results", {}).get("bindings", [])
+
+async def _search_candidates(client: httpx.AsyncClient, text: str) -> list[dict]:
+    """wbsearchentities: label/alias search. Each hit reports which string
+    actually matched (match.text) — used to require an exact match below,
+    rather than trusting relevance ranking."""
+    data = await _wd_api_get(
+        client,
+        {"action": "wbsearchentities", "search": text, "language": "en", "limit": 10, "type": "item"},
+    )
+    return data.get("search", [])
+
+
+async def _get_entities(client: httpx.AsyncClient, ids: list[str]) -> dict[str, dict]:
+    """wbgetentities, batched: direct P31 (instance-of) ids, P1813 (short name,
+    en) if present, and the en label. One call for up to 50 ids."""
+    if not ids:
+        return {}
+    data = await _wd_api_get(
+        client,
+        {"action": "wbgetentities", "ids": "|".join(ids), "props": "claims|labels", "languages": "en"},
+    )
+    entities = data.get("entities", {})
+
+    out: dict[str, dict] = {}
+    for qid, ent in entities.items():
+        claims = ent.get("claims", {})
+        p31_ids = [
+            c["mainsnak"]["datavalue"]["value"]["id"]
+            for c in claims.get("P31", [])
+            if c.get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("id")
+        ]
+        short_name = None
+        for c in claims.get("P1813", []):
+            value = c.get("mainsnak", {}).get("datavalue", {}).get("value", {})
+            if value.get("language") == "en" and value.get("text"):
+                short_name = value["text"]
+                break
+        label = ent.get("labels", {}).get("en", {}).get("value")
+        out[qid] = {"label": label, "p31": p31_ids, "short_name": short_name}
+    return out
+
+
+async def _classify_class_qids(client: httpx.AsyncClient, class_qids: set[str]) -> dict[str, str]:
+    """Resolve each P31 class to the specific ALLOWED/LANDMARK class qid it
+    counts as. Classes already in one of those sets resolve to themselves;
+    anything else is checked one hop up via its own direct (non-transitive)
+    P279 parents. Returns {class_qid: resolved_qid_or_'other'}."""
+    result = {q: q for q in class_qids if q in _ALLOWED_SET or q in _LANDMARK_SET}
+    unknown = [q for q in class_qids if q not in result]
+    if not unknown:
+        return result
+
+    data = await _wd_api_get(
+        client,
+        {"action": "wbgetentities", "ids": "|".join(unknown), "props": "claims"},
+    )
+    entities = data.get("entities", {})
+    for qid in unknown:
+        parents = {
+            c["mainsnak"]["datavalue"]["value"]["id"]
+            for c in entities.get(qid, {}).get("claims", {}).get("P279", [])
+            if c.get("mainsnak", {}).get("datavalue", {}).get("value", {}).get("id")
+        }
+        allowed_parent = next((p for p in parents if p in _ALLOWED_SET), None)
+        landmark_parent = next((p for p in parents if p in _LANDMARK_SET), None)
+        result[qid] = allowed_parent or landmark_parent or "other"
+    return result
+
+
+def _allowed_entity_type(p31_ids: list[str], class_kind: dict[str, str]) -> str | None:
+    for qid in p31_ids:
+        resolved = class_kind.get(qid, qid)
+        if resolved in _ALLOWED_SET:
+            return _entity_type_for_class(resolved)
+    return None
 
 
 async def validate_place(raw_text: str) -> PlaceLookupResult:
@@ -219,39 +280,37 @@ async def validate_place(raw_text: str) -> PlaceLookupResult:
     if macro_hit:
         return PlaceLookupResult(True, macro_hit, "macro_region", None)
 
-    bindings = await _query_wikidata(text)
-    if not bindings:
-        return PlaceLookupResult(False, None, None, None)
+    normalized_input = normalize(text)
 
-    # Group by item: an item may match multiple classes (e.g. a city that is
-    # also a capital) — we just need the set of classes per item and any
-    # short-name alias.
-    by_item: dict[str, dict] = {}
-    for b in bindings:
-        qid = b["item"]["value"].rsplit("/", 1)[-1]
-        entry = by_item.setdefault(qid, {"label": None, "classes": set(), "short_name": None})
-        entry["label"] = b.get("itemLabel", {}).get("value", entry["label"])
-        class_qid = b.get("class", {}).get("value", "").rsplit("/", 1)[-1]
-        if class_qid:
-            entry["classes"].add(class_qid)
-        short = b.get("shortName", {}).get("value")
-        if short:
-            entry["short_name"] = short
+    async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT) as client:
+        candidates = await _search_candidates(client, text)
+        # Only trust candidates whose matched string is exactly what was typed
+        # (case/accent-insensitive) — mwapi/wbsearchentities ranks by
+        # relevance, not exactness, so without this filter an unrelated but
+        # "relevant" entity could be picked.
+        exact = [c for c in candidates if normalize(c.get("match", {}).get("text", "")) == normalized_input]
+        if not exact:
+            return PlaceLookupResult(False, None, None, None)
 
-    # Prefer an item with an ALLOWED class (the "Perth Airport" rule: accept if
-    # ANY matching entity is an allowed place class, even if another same-label
-    # entity is a landmark).
-    allowed_items = [
-        (qid, e) for qid, e in by_item.items() if e["classes"] & set(ALLOWED_CLASS_QIDS)
-    ]
-    if not allowed_items:
-        return PlaceLookupResult(False, None, None, None)
+        ids = [c["id"] for c in exact]
+        entities = await _get_entities(client, ids)
 
-    qid, entry = allowed_items[0]
-    allowed_class = next(iter(entry["classes"] & set(ALLOWED_CLASS_QIDS)))
-    entity_type = _entity_type_for_class(allowed_class)
+        all_class_qids: set[str] = set()
+        for qid in ids:
+            all_class_qids.update(entities.get(qid, {}).get("p31", []))
+        class_kind = await _classify_class_qids(client, all_class_qids)
 
-    label = entry["label"] or text
-    canonical = entry["short_name"] or strip_political_form(label)
+    # Perth Airport rule: accept if ANY exact-matching entity resolves to an
+    # allowed class, even if another exact-matching entity is a landmark.
+    for qid in ids:
+        entry = entities.get(qid)
+        if not entry:
+            continue
+        entity_type = _allowed_entity_type(entry["p31"], class_kind)
+        if entity_type is None:
+            continue
+        label = entry["label"] or text
+        canonical = entry["short_name"] or strip_political_form(label)
+        return PlaceLookupResult(True, canonical, entity_type, qid)
 
-    return PlaceLookupResult(True, canonical, entity_type, qid)
+    return PlaceLookupResult(False, None, None, None)
