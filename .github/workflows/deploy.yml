@@ -18,6 +18,22 @@ jobs:
             set -e
             export XDG_RUNTIME_DIR=/run/user/$(id -u)
             cd ~/discography
+
+            STASHED=0
+            if ! git diff --quiet || ! git diff --cached --quiet; then
+              git stash push -u -m "pre-deploy-autostash"
+              STASHED=1
+            fi
+
             git pull origin main
+
+            if [ "$STASHED" = "1" ]; then
+              if ! git stash pop; then
+                echo "ERROR: local changes on the server conflict with the pulled code." >&2
+                echo "Resolve manually on the droplet: git status / git stash list." >&2
+                exit 1
+              fi
+            fi
+
             .venv/bin/pip install -r requirements.txt --quiet
             systemctl --user restart discography
